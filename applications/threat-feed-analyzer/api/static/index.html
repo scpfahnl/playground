@@ -52,7 +52,7 @@ function showTopStories(topStories) {
   const container = document.getElementById("top-stories");
   for (const topStory of topStories) {
     const card = addElement(container, "div", null, "story");
-    addElement(card, "h3", topStory.title);
+    addElement(card, "h3", topStory.summary_title);
     addElement(card, "div", new Set(topStory.sources).size + " sites", "meta");
     addElement(card, "p", topStory.summary);
     const list = addElement(card, "ul");
@@ -78,7 +78,7 @@ async function search(event) {
   const results = await resp.json();
   for (const result of results) {
     const card = addElement(container, "div", null, "story");
-    addLink(addElement(card, "h3"), result.title, result.link);
+    addLink(addElement(card, "h3"), result.title, result.url);
     addElement(card, "div", result.source + " · " + new Date(result.published).toLocaleString() + " · score " + result.score.toFixed(2), "meta");
     addElement(card, "p", result.summary);
   }

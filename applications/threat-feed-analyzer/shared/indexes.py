@@ -13,7 +13,7 @@ INDEXES = {
                 "source": {"type": "keyword"},
                 "id": {"type": "keyword"},
                 "title": {"type": "text"},
-                "link": {"type": "keyword"},
+                "url": {"type": "keyword"},
                 "summary": {"type": "text"},
                 "published": {"type": "date"},
                 "tags": {"type": "keyword"},

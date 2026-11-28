@@ -7,6 +7,7 @@ import signal
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 
 import boto3
@@ -51,25 +52,37 @@ FEEDS = {
     "siliconangle": "https://siliconangle.com/category/security/feed/",
     "industrialcyber": "https://industrialcyber.co/feed/",
 }
-TOP_STORIES_PROMPT = (
+SYSTEM_PROMPT = (
     "You are a security news analyst. You are given news stories from different sites about the same security event. "
     "Write a short headline and a 2-3 sentence summary of the event."
 )
-TOP_STORIES_SCHEMA = {
+CHAT_RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
-        "title": {"type": "string"},
+        "summary_title": {"type": "string"},
         "summary": {"type": "string"},
     },
-    "required": ["title", "summary"],
+    "required": ["summary_title", "summary"],
 }
 SIMILARITY_SCORE = 0.875
+
+
+@dataclass
+class Story:
+    source: str
+    id: str
+    title: str
+    url: str
+    summary: str
+    published: str
+    tags: list[str]
+
 
 def stop(signum, frame):
     global running
     running = False
 
-def fetch_feed(source: str, url: str) -> list[dict]:
+def fetch_feed(source: str, url: str) -> list[Story] | None:
     try:
         resp = requests.get(url, timeout=10, headers={"User-Agent": "threat-feed-analyzer/0.1"})
         resp.raise_for_status()
@@ -77,90 +90,95 @@ def fetch_feed(source: str, url: str) -> list[dict]:
         if feed.bozo and not feed.entries:
             raise ValueError(f"invalid feed: {feed.bozo_exception}")
     except Exception as err:
-        return [{"source": source, "failed": str(err)}]
+        # TODO update with logging when implemented
+        print(f"feed {source} failed: {err}", flush=True)
+        return None
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
     stories = []
-    for e in feed.entries:
-        if not e.get("published_parsed") or not e.get("title") or not e.get("link"):
+    for entry in feed.entries:
+        if not entry.get("published_parsed") or not entry.get("title") or not entry.get("link"):
             continue
-        published = datetime(*e.published_parsed[:6], tzinfo=timezone.utc)
+        published = datetime(*entry.published_parsed[:6], tzinfo=timezone.utc)
         if published < cutoff:
             continue
-        stories.append({
-            "source": source,
-            "id": e.get("id", e.link),
-            "title": e.title,
-            "link": e.link,
-            "summary": " ".join(html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<p>The post .*? appeared first on .*?</p>", "", e.get("summary", "")))).split()),
-            "published": published.isoformat(),
-            "tags": [t.term for t in e.get("tags", [])],
-        })
+        stories.append(Story(
+            source=source,
+            id=entry.get("id", entry.link),
+            title=entry.title,
+            url=entry.link,
+            summary=" ".join(html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<p>The post .*? appeared first on .*?</p>", "", entry.get("summary", "")))).split()),
+            published=published.isoformat(),
+            tags=[tag.term for tag in entry.get("tags", [])],
+        ))
     return stories
 
 
-def fetch_stories() -> list[dict]:
+def fetch_feeds() -> list[Story]:
     stories = []
+    failed = 0
     with ThreadPoolExecutor(max_workers=len(FEEDS)) as pool:
         for result in pool.map(fetch_feed, FEEDS.keys(), FEEDS.values()):
-            stories.extend(result)
+            if result is None:
+                failed += 1
+            else:
+                stories.extend(result)
 
-    failed = len([s for s in stories if "failed" in s])
     if failed == len(FEEDS):
-        raise RuntimeError(f"all feeds failed: {stories}")
+        raise RuntimeError("all feeds failed")
     return stories
 
 
-def index_stories(stories: list[dict]) -> list[dict]:
-    docs = []
-    texts = []
-    for s in stories:
-        if "failed" not in s:
-            docs.append({"_index": f"stories-{s['published'][:4]}","_id": hashlib.sha256(s["link"].encode()).hexdigest(), "_source": dict(s)})
-            texts.append(s["title"] + "\n" + s["summary"])
+def index_stories(stories: list[Story]) -> list[dict]:
+    opensearch_docs = []
+    embedding_inputs = []
+    for story in stories:
+        year = story.published[:4]
+        opensearch_docs.append({"_index": f"stories-{year}", "_id": hashlib.sha256(story.url.encode()).hexdigest(), "_source": asdict(story)})
+        embedding_inputs.append(story.title + "\n" + story.summary)
 
-    resp = requests.post(f"{EMBEDDING_URL}/embeddings", json={"model": EMBEDDING_MODEL, "input": texts}, timeout=120)
+    resp = requests.post(f"{EMBEDDING_URL}/embeddings", json={"model": EMBEDDING_MODEL, "input": embedding_inputs}, timeout=120)
     resp.raise_for_status()
     data = resp.json()["data"]
-    for i in range(len(docs)):
-        docs[i]["_source"]["embedding"] = data[i]["embedding"]
-    helpers.bulk(opensearch, docs, refresh=True)
-    return docs
+    for i in range(len(opensearch_docs)):
+        opensearch_docs[i]["_source"]["embedding"] = data[i]["embedding"]
+    helpers.bulk(opensearch, opensearch_docs, refresh=True)
+    return opensearch_docs
 
 
-def group_stories(docs: list[dict]) -> list[dict]:
+def group_stories(opensearch_docs: list[dict]) -> list[dict]:
     top_stories = []
     seen = set()
-    for doc in docs:
+    for doc in opensearch_docs:
         if doc["_id"] in seen:
             continue
         hits = opensearch.search(index="stories-*", body={
             "min_score": SIMILARITY_SCORE,
             "query": {"knn": {"embedding": {"vector": doc["_source"]["embedding"], "k": 20, "filter": {"range": {"published": {"gte": "now-24h"}}}}}},
         })["hits"]["hits"]
-        top_story = {"sources": [], "titles": [], "stories": [], "links": []}
+        story_group = {"sources": [], "titles": [], "stories": [], "links": []}
         for hit in hits:
             if hit["_id"] not in seen:
                 seen.add(hit["_id"])
-                top_story["sources"].append(hit["_source"]["source"])
-                top_story["titles"].append(hit["_source"]["title"])
-                top_story["stories"].append(hit["_source"]["title"] + "\n" + hit["_source"]["summary"])
-                top_story["links"].append(hit["_source"]["link"])
-        if len(set(top_story["sources"])) > 1:
-            top_stories.append(top_story)
-    top_stories.sort(key=lambda top_story: len(set(top_story["sources"])), reverse=True)
+                story_group["sources"].append(hit["_source"]["source"])
+                story_group["titles"].append(hit["_source"]["title"])
+                story_group["stories"].append(hit["_source"]["title"] + "\n" + hit["_source"]["summary"])
+                story_group["links"].append(hit["_source"]["url"])
+        if len(set(story_group["sources"])) > 1:
+            top_stories.append(story_group)
+    top_stories.sort(key=lambda story_group: len(set(story_group["sources"])), reverse=True)
     return top_stories[:5]
 
 
-def summarize_group(top_story: dict) -> dict:
+def summarize_group(story_group: dict) -> dict:
     resp = requests.post(f"{CHAT_URL}/chat/completions", json={
         "model": CHAT_MODEL,
         "temperature": 0,
         "messages": [
-            {"role": "system", "content": TOP_STORIES_PROMPT},
-            {"role": "user", "content": "\n\n".join(top_story["stories"])},
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "\n\n".join(story_group["stories"])},
         ],
-        "response_format": {"type": "json_schema", "json_schema": {"name": "top_story", "schema": TOP_STORIES_SCHEMA}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "top_story", "schema": CHAT_RESPONSE_SCHEMA}},
     }, timeout=120)
     resp.raise_for_status()
     return json.loads(resp.json()["choices"][0]["message"]["content"])
@@ -175,10 +193,11 @@ def run_job(job_id: uuid.UUID):
         job.status = "running"
         db.commit()
 
-        docs = index_stories(fetch_stories())
-        top_stories = group_stories(docs)
-        for top_story in top_stories:
-            top_story.update(summarize_group(top_story))
+        stories = fetch_feeds()
+        opensearch_docs = index_stories(stories)
+        top_stories = group_stories(opensearch_docs)
+        for story_group in top_stories:
+            story_group.update(summarize_group(story_group))
 
         job.result = {"top_stories": top_stories}
         job.status = "completed"

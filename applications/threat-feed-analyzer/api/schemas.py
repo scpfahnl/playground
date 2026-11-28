@@ -23,6 +23,6 @@ class SearchResult(BaseModel):
     score: float
     source: str
     title: str
-    link: str
+    url: str
     summary: str
     published: datetime

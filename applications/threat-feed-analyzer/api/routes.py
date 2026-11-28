@@ -76,5 +76,5 @@ def search(q: str):
     results = []
     for hit in hits:
         story = hit["_source"]
-        results.append(SearchResult(score=hit["_score"], source=story["source"], title=story["title"], link=story["link"], summary=story["summary"], published=story["published"]))
+        results.append(SearchResult(score=hit["_score"], source=story["source"], title=story["title"], url=story["url"], summary=story["summary"], published=story["published"]))
     return results
