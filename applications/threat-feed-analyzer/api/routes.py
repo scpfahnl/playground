@@ -2,27 +2,27 @@ import json
 import os
 import uuid
 
-import boto3
 import requests
-from fastapi import APIRouter, Depends, HTTPException
-from opensearchpy import OpenSearch
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from shared.db import get_db
 from shared.models import Job
 from schemas import JobResponse, SearchResult, SummarizeResponse
 
 router = APIRouter()
-sqs = boto3.client("sqs")
-opensearch = OpenSearch(os.environ["OPENSEARCH_URL"])
 EMBEDDING_URL = os.environ["EMBEDDING_URL"]
 EMBEDDING_MODEL = os.environ["EMBEDDING_MODEL"]
 SEARCH_INSTRUCT = "Given a search query, retrieve relevant security news stories"
 
 
+def get_db(request: Request):
+    with request.app.state.session_factory() as db:
+        yield db
+
+
 @router.post("/summarize", response_model=SummarizeResponse)
-def summarize(db: Session = Depends(get_db)):
+def summarize(request: Request, db: Session = Depends(get_db)):
     job = Job()
     try:
         db.add(job)
@@ -31,7 +31,7 @@ def summarize(db: Session = Depends(get_db)):
         raise HTTPException(status_code=503, detail="Database unavailable")
 
     try:
-        sqs.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({"job_id": str(job.job_id)}))
+        request.app.state.sqs_client.send_message(QueueUrl=os.environ["QUEUE_URL"], MessageBody=json.dumps({"job_id": str(job.job_id)}))
     except Exception as e:
         job.status = "failed"
         job.error = str(e)
@@ -59,7 +59,7 @@ def get_job(job_id: uuid.UUID, db: Session = Depends(get_db)):
 
 
 @router.get("/search", response_model=list[SearchResult])
-def search(q: str):
+def search(request: Request, q: str):
     resp = requests.post(f"{EMBEDDING_URL}/embeddings", json={
         "model": EMBEDDING_MODEL,
         "input": f"Instruct: {SEARCH_INSTRUCT}\nQuery: {q}",
@@ -67,7 +67,7 @@ def search(q: str):
     resp.raise_for_status()
     embedding = resp.json()["data"][0]["embedding"]
 
-    hits = opensearch.search(index="stories-*", body={
+    hits = request.app.state.opensearch_client.search(index="stories-*", body={
         "size": 5,
         "_source": {"excludes": ["embedding"]},
         "query": {"knn": {"embedding": {"vector": embedding, "k": 5}}},

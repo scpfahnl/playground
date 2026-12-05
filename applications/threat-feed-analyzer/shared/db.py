@@ -3,14 +3,10 @@ import os
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-engine = create_engine(os.environ["DATABASE_URL"], pool_size=5, max_overflow=0)
-SessionLocal = sessionmaker(bind=engine)
-
-
 class Base(DeclarativeBase):
     pass
 
 
-def get_db():
-    with SessionLocal() as db:
-        yield db
+def create_db_engine():
+    db_engine = create_engine(os.environ["DATABASE_URL"], pool_size=5, max_overflow=0)
+    return db_engine, sessionmaker(bind=db_engine)

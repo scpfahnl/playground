@@ -16,9 +16,10 @@ import requests
 from opensearchpy import OpenSearch, helpers
 from sqlalchemy import func
 
-from shared.db import SessionLocal
+from shared.db import create_db_engine
 from shared.models import Job
 
+db_engine, SessionLocal = create_db_engine()
 sqs = boto3.client("sqs")
 opensearch = OpenSearch(os.environ["OPENSEARCH_URL"])
 QUEUE_URL = os.environ["QUEUE_URL"]
