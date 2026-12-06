@@ -6,3 +6,4 @@ boto3==1.43.56
 alembic
 requests
 opensearch-py
+prometheus-fastapi-instrumentator

@@ -5,6 +5,7 @@ import boto3
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from opensearchpy import OpenSearch
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from routes import router
 from shared.db import create_db_engine
@@ -22,6 +23,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(router)
+Instrumentator().instrument(app).expose(app)
 
 
 @app.get("/health")
